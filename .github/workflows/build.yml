@@ -1,0 +1,1077 @@
+name: Build MackVision APK
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write project files
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_SG'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.superiptv"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.superiptv"
+                  minSdk = 21
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildFeatures { compose = true }
+              composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.activity:activity-compose:1.9.0")
+              implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.3")
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.media3:media3-exoplayer:1.3.1")
+              implementation("androidx.media3:media3-exoplayer-hls:1.3.1")
+              implementation("androidx.media3:media3-ui:1.3.1")
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+              implementation("io.coil-kt:coil-compose:2.6.0")
+          }
+          EOF_SG
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_SG'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-feature android:name="android.software.leanback" android:required="false" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@drawable/logo"
+                  android:banner="@drawable/logo"
+                  android:usesCleartextTraffic="true"
+                  android:largeHeap="true"
+                  android:theme="@style/Theme.App">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation|uiMode|screenLayout|smallestScreenSize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                          <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".RecordService"
+                      android:exported="false"
+                      android:foregroundServiceType="dataSync" />
+              </application>
+          </manifest>
+          EOF_SG
+          mkdir -p app/src/main/java/com/superiptv
+          cat > app/src/main/java/com/superiptv/Data.kt <<'EOF_SG'
+          package com.superiptv
+
+          import android.util.Xml
+          import org.xmlpull.v1.XmlPullParser
+          import java.io.InputStream
+          import java.text.SimpleDateFormat
+          import java.util.Locale
+
+          enum class Kind { LIVE, PPV, MOVIE, SERIES }
+
+          data class Channel(
+              val name: String, val group: String, val logo: String,
+              val url: String, val epgId: String, val kind: Kind
+          )
+
+          data class Program(val title: String, val desc: String, val start: Long, val end: Long)
+
+          object M3u {
+              private val attr = Regex("""([\w-]+)="([^"]*)"""")
+              private val seriesRx = Regex("series|shows", RegexOption.IGNORE_CASE)
+              private val movieRx = Regex("movie|vod|film|cinema", RegexOption.IGNORE_CASE)
+
+              private val ppvRx = Regex("""\bppv\b|pay.?per.?view""", RegexOption.IGNORE_CASE)
+
+              private fun kindOf(url: String, group: String, name: String, extra: Regex?): Kind = when {
+                  ppvRx.containsMatchIn(group) || ppvRx.containsMatchIn(name) ||
+                      (extra != null && extra.containsMatchIn(group)) -> Kind.PPV
+                  "/series/" in url || seriesRx.containsMatchIn(group) -> Kind.SERIES
+                  "/movie/" in url || movieRx.containsMatchIn(group) -> Kind.MOVIE
+                  else -> Kind.LIVE
+              }
+
+              /** Returns channels plus the guide URL declared in the playlist header (url-tvg), if any. */
+              fun parse(lines: Sequence<String>, extraPpv: List<String> = emptyList()): Pair<List<Channel>, String?> {
+                  val extra = extraPpv.filter { it.isNotBlank() }.takeIf { it.isNotEmpty() }
+                      ?.let { w -> Regex(w.joinToString("|") { Regex.escape(it.trim()) }, RegexOption.IGNORE_CASE) }
+                  val out = ArrayList<Channel>()
+                  var tvg: String? = null
+                  var a = emptyMap<String, String>()
+                  var name = ""
+                  var pending = false
+                  for (raw in lines) {
+                      val l = raw.trim()
+                      when {
+                          l.startsWith("#EXTM3U") -> tvg = attr.findAll(l)
+                              .firstOrNull { it.groupValues[1] == "url-tvg" }
+                              ?.groupValues?.get(2)?.split(",")?.firstOrNull()?.trim()
+                          l.startsWith("#EXTINF") -> {
+                              a = attr.findAll(l).associate { it.groupValues[1].lowercase() to it.groupValues[2] }
+                              name = l.substringAfterLast(',').trim().ifEmpty { a["tvg-name"] ?: "Channel" }
+                              pending = true
+                          }
+                          l.isNotEmpty() && !l.startsWith("#") && pending -> {
+                              val g = a["group-title"] ?: ""
+                              out.add(Channel(name, g, a["tvg-logo"] ?: "", l, a["tvg-id"] ?: "", kindOf(l, g, name, extra)))
+                              pending = false
+                          }
+                      }
+                  }
+                  return out to tvg
+              }
+          }
+
+          object Xmltv {
+              private val fmt = SimpleDateFormat("yyyyMMddHHmmss Z", Locale.US)
+              private fun t(s: String?): Long = try { fmt.parse(s!!.trim())!!.time } catch (e: Exception) { 0L }
+
+              fun parse(ins: InputStream, from: Long, to: Long, keep: Set<String>? = null): Map<String, List<Program>> {
+                  val p = Xml.newPullParser()
+                  p.setInput(ins, null)
+                  val map = HashMap<String, MutableList<Program>>()
+                  var ch = ""; var s = 0L; var e = 0L; var title = ""; var desc = ""; var tag = ""
+                  var ev = p.eventType
+                  while (ev != XmlPullParser.END_DOCUMENT) {
+                      when (ev) {
+                          XmlPullParser.START_TAG -> {
+                              tag = p.name
+                              if (tag == "programme") {
+                                  ch = p.getAttributeValue(null, "channel") ?: ""
+                                  s = t(p.getAttributeValue(null, "start"))
+                                  e = t(p.getAttributeValue(null, "stop"))
+                                  title = ""; desc = ""
+                              }
+                          }
+                          XmlPullParser.TEXT -> {
+                              if (tag == "title" && title.isEmpty()) title = p.text
+                              else if (tag == "desc" && desc.isEmpty()) desc = p.text
+                          }
+                          XmlPullParser.END_TAG -> {
+                              if (p.name == "programme" && e > from && s < to && (keep == null || ch in keep))
+                                  map.getOrPut(ch) { ArrayList() }.add(Program(title, desc, s, e))
+                              tag = ""
+                          }
+                      }
+                      ev = p.next()
+                  }
+                  return map.mapValues { it.value.sortedBy { x -> x.start } }
+              }
+          }
+          EOF_SG
+          mkdir -p app/src/main/java/com/superiptv
+          cat > app/src/main/java/com/superiptv/MainActivity.kt <<'EOF_SG'
+          package com.superiptv
+
+          import android.app.Application
+          import android.content.Context
+          import android.net.Uri
+          import android.os.Bundle
+          import android.widget.Toast
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.activity.viewModels
+          import androidx.compose.foundation.*
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.*
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.*
+          import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.focus.*
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.layout.ContentScale
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.platform.LocalDensity
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import androidx.lifecycle.AndroidViewModel
+          import androidx.lifecycle.viewModelScope
+          import androidx.lifecycle.viewmodel.compose.viewModel
+          import coil.compose.AsyncImage
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.launch
+          import java.io.File
+          import java.util.Date
+
+          val ACC = Color(0xFF3FB6A8)
+          val BG = Color(0xFF0E131A)
+          val PANEL = Color(0xFF1C2633)
+          val LINE = Color(0xFF2E3B4D)
+
+          data class PlayItem(val title: String, val url: String, val ch: Channel?)
+
+          fun hm(c: Context, ms: Long): String = android.text.format.DateFormat.getTimeFormat(c).format(Date(ms))
+
+          class Vm(app: Application) : AndroidViewModel(app) {
+              var channels by mutableStateOf<List<Channel>>(emptyList()); private set
+              var epg by mutableStateOf<Map<String, List<Program>>>(emptyMap()); private set
+              var loading by mutableStateOf(false); private set
+              var error by mutableStateOf<String?>(null); private set
+              var tab by mutableStateOf(0)
+              var playing by mutableStateOf<PlayItem?>(null)
+
+              val live: List<Channel> get() = channels.filter { it.kind == Kind.LIVE }
+              val ppv: List<Channel> get() = channels.filter { it.kind == Kind.PPV }
+
+              init { reload(false) }
+
+              fun reload(refresh: Boolean) {
+                  viewModelScope.launch {
+                      loading = true; error = null
+                      try {
+                          val r = Repo.load(getApplication(), refresh)
+                          channels = r.first; epg = r.second
+                      } catch (e: Exception) { error = e.message ?: "Couldn't load the playlist" }
+                      loading = false
+                  }
+              }
+
+              /** Record a PPV or live channel right now for a fixed number of hours (events often run long). */
+              fun recordFor(c: Channel, hours: Int) {
+                  val ctx = getApplication<Application>()
+                  RecordService.start(ctx, c.url, c.name, System.currentTimeMillis() + hours * 3_600_000L)
+                  Toast.makeText(ctx, "Recording for $hours hours", Toast.LENGTH_SHORT).show()
+              }
+
+              fun play(c: Channel) { playing = PlayItem(c.name, c.url, c) }
+              fun playFile(f: File) { playing = PlayItem(f.nameWithoutExtension, Uri.fromFile(f).toString(), null) }
+
+              fun programs(c: Channel): List<Program> = epg[c.epgId] ?: epg[c.name] ?: emptyList()
+              fun nowOn(c: Channel): Program? {
+                  val t = System.currentTimeMillis()
+                  return programs(c).firstOrNull { it.start <= t && t < it.end }
+              }
+
+              fun record(c: Channel, p: Program?) {
+                  val ctx = getApplication<Application>()
+                  val now = System.currentTimeMillis()
+                  val s = p?.start ?: now
+                  val e = (p?.end ?: (now + 3600_000L)) + if (c.kind == Kind.PPV) 1_800_000L else 120_000L
+                  val label = c.name + (p?.let { " " + it.title } ?: "")
+                  val later = s - 60_000L > now
+                  if (later) RecordService.schedule(ctx, c.url, label, s - 60_000L, e) else RecordService.start(ctx, c.url, label, e)
+                  Toast.makeText(ctx, if (later) "Recording scheduled" else "Recording started", Toast.LENGTH_SHORT).show()
+              }
+          }
+
+          class MainActivity : ComponentActivity() {
+              private val vm: Vm by viewModels()
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContent {
+                      MaterialTheme(
+                          colorScheme = darkColorScheme(
+                              primary = ACC, background = BG, surface = PANEL,
+                              onSurface = Color.White, onBackground = Color.White
+                          )
+                      ) {
+                          Surface(Modifier.fillMaxSize(), color = BG) {
+                              val p = vm.playing
+                              if (p != null) PlayerScreen(vm, p) else Home(vm)
+                          }
+                      }
+                  }
+              }
+              override fun onStop() { super.onStop(); vm.playing = null }
+          }
+
+          // ---------- shared focusable building blocks (clear focus ring for remotes) ----------
+
+          @Composable
+          fun Cell(modifier: Modifier = Modifier, onClick: () -> Unit, content: @Composable BoxScope.(Boolean) -> Unit) {
+              var f by remember { mutableStateOf(false) }
+              val sh = RoundedCornerShape(10.dp)
+              Box(
+                  modifier.onFocusChanged { f = it.isFocused }
+                      .clip(sh).background(if (f) ACC else PANEL)
+                      .border(if (f) 3.dp else 1.dp, if (f) Color.White else LINE, sh)
+                      .clickable(onClick = onClick).padding(10.dp)
+              ) { content(f) }
+          }
+
+          @Composable
+          fun Btn(text: String, modifier: Modifier = Modifier, selected: Boolean = false, onClick: () -> Unit) =
+              Cell(modifier, onClick) { f ->
+                  Text(
+                      text, maxLines = 1,
+                      color = if (f) Color.Black else if (selected) ACC else Color.White,
+                      fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                  )
+              }
+
+          // ---------- home ----------
+
+          @Composable
+          fun Home(vm: Vm) {
+              val tabs = listOf("Live TV", "PPV", "Movies", "Series", "Recordings", "Settings")
+              Column(Modifier.fillMaxSize().padding(24.dp)) {
+                  Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                      Text("MackVision", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = ACC)
+                      Spacer(Modifier.width(16.dp))
+                      tabs.forEachIndexed { i, t -> Btn(t, selected = vm.tab == i) { vm.tab = i } }
+                      if (vm.loading) CircularProgressIndicator(Modifier.size(24.dp), color = ACC)
+                  }
+                  vm.error?.let { Text(it, color = Color(0xFFFF8A80), modifier = Modifier.padding(top = 8.dp)) }
+                  Spacer(Modifier.height(14.dp))
+                  when (vm.tab) {
+                      0 -> Guide(vm)
+                      1 -> Ppv(vm)
+                      2 -> Vod(vm, Kind.MOVIE)
+                      3 -> Vod(vm, Kind.SERIES)
+                      4 -> Recordings(vm)
+                      else -> Settings(vm)
+                  }
+              }
+          }
+
+          // ---------- TV guide ----------
+
+          @Composable
+          fun Guide(vm: Vm) {
+              val ctx = LocalContext.current
+              val live = vm.live
+              if (live.isEmpty()) {
+                  Text(if (vm.loading) "Loading channels…" else "No channels yet. Open Settings and add your playlist.")
+                  return
+              }
+              var sel by remember { mutableStateOf("All") }
+              var dlg by remember { mutableStateOf<Pair<Channel, Program?>?>(null) }
+              val groups = remember(live) { listOf("All") + live.map { it.group }.filter { it.isNotBlank() }.distinct().sorted() }
+              val shown = remember(live, sel) { if (sel == "All") live else live.filter { it.group == sel } }
+              val now = System.currentTimeMillis()
+              val w0 = now / 1_800_000L * 1_800_000L - 1_800_000L
+              val w1 = w0 + 4 * 3_600_000L
+              val scroll = rememberScrollState()
+              val px = with(LocalDensity.current) { 150.dp.toPx().toInt() }
+              LaunchedEffect(Unit) { delay(300); scroll.scrollTo(px) }
+
+              LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                  items(groups) { g -> Btn(g, selected = g == sel) { sel = g } }
+              }
+              Spacer(Modifier.height(10.dp))
+              Row {
+                  Spacer(Modifier.width(230.dp))
+                  Row(Modifier.weight(1f).horizontalScroll(scroll)) {
+                      for (k in 0 until 8) Text(hm(ctx, w0 + k * 1_800_000L), Modifier.width(150.dp), color = Color(0xFF8D9BAD))
+                  }
+              }
+              LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                  items(shown) { ch ->
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                          Cell(Modifier.width(220.dp).height(56.dp), onClick = { vm.play(ch) }) { f ->
+                              Row(verticalAlignment = Alignment.CenterVertically) {
+                                  if (ch.logo.isNotBlank()) AsyncImage(ch.logo, null, Modifier.size(36.dp), contentScale = ContentScale.Fit)
+                                  Spacer(Modifier.width(8.dp))
+                                  Text(ch.name, maxLines = 1, color = if (f) Color.Black else Color.White)
+                              }
+                          }
+                          Spacer(Modifier.width(10.dp))
+                          Row(Modifier.weight(1f).horizontalScroll(scroll)) {
+                              val progs = vm.programs(ch).filter { it.end > w0 && it.start < w1 }
+                              if (progs.isEmpty()) {
+                                  Cell(Modifier.width(1200.dp).height(56.dp), onClick = { dlg = ch to null }) { f ->
+                                      Text("No guide data · watch live", color = if (f) Color.Black else Color(0xFF8D9BAD))
+                                  }
+                              } else {
+                                  var cursor = w0
+                                  for (p in progs) {
+                                      val s = maxOf(p.start, cursor, w0)
+                                      val e = minOf(p.end, w1)
+                                      if (e <= s) continue
+                                      if (s > cursor) Spacer(Modifier.width(((s - cursor) / 60000f * 5f).dp))
+                                      Cell(Modifier.width(((e - s) / 60000f * 5f).dp).padding(end = 2.dp).height(56.dp),
+                                          onClick = { dlg = ch to p }) { f ->
+                                          Text(p.title, maxLines = 1, color = if (f) Color.Black else Color.White)
+                                      }
+                                      cursor = e
+                                  }
+                              }
+                          }
+                      }
+                  }
+              }
+              dlg?.let { (c, p) -> ProgramDialog(vm, c, p) { dlg = null } }
+          }
+
+          @Composable
+          fun ProgramDialog(vm: Vm, ch: Channel, p: Program?, onClose: () -> Unit) {
+              val ctx = LocalContext.current
+              val fr = remember { FocusRequester() }
+              LaunchedEffect(Unit) { delay(250); try { fr.requestFocus() } catch (e: Exception) {} }
+              AlertDialog(
+                  onDismissRequest = onClose,
+                  title = { Text(p?.title ?: ch.name) },
+                  text = {
+                      Text(buildString {
+                          if (p != null) append("${hm(ctx, p.start)} – ${hm(ctx, p.end)}\n")
+                          append(p?.desc.orEmpty().take(300))
+                      })
+                  },
+                  confirmButton = {
+                      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          Btn("Watch live", Modifier.focusRequester(fr)) { vm.play(ch); onClose() }
+                          if (p != null) Btn("Record") { vm.record(ch, p); onClose() }
+                          else if (ch.kind == Kind.PPV) {
+                              Btn("Record 3 h") { vm.recordFor(ch, 3); onClose() }
+                              Btn("Record 5 h") { vm.recordFor(ch, 5); onClose() }
+                          }
+                      }
+                  }
+              )
+          }
+
+          // ---------- on demand ----------
+
+          @Composable
+          fun Vod(vm: Vm, kind: Kind) {
+              var q by remember { mutableStateOf("") }
+              val found = remember(vm.channels, kind, q) {
+                  vm.channels.filter { it.kind == kind && (q.isBlank() || it.name.contains(q, true)) }
+              }
+              val groups = remember(found) { found.groupBy { it.group.ifBlank { "Other" } }.toList() }
+              OutlinedTextField(q, { q = it }, label = { Text("Search") }, singleLine = true)
+              if (found.isEmpty()) {
+                  Text("Nothing here yet. On-demand titles appear when your playlist includes movie or series groups.",
+                      Modifier.padding(top = 12.dp))
+                  return
+              }
+              LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                  items(groups, key = { it.first }) { (g, list) ->
+                      Text(g, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp))
+                      LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                          items(list.take(60)) { c ->
+                              Cell(Modifier.width(150.dp), onClick = { vm.play(c) }) { f ->
+                                  Column {
+                                      AsyncImage(c.logo.ifBlank { null }, null,
+                                          Modifier.height(200.dp).fillMaxWidth().background(BG), contentScale = ContentScale.Crop)
+                                      Text(c.name, maxLines = 2, fontSize = 14.sp, color = if (f) Color.Black else Color.White,
+                                          modifier = Modifier.padding(top = 6.dp))
+                                  }
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+
+          // ---------- DVR library ----------
+
+          @Composable
+          fun Recordings(vm: Vm) {
+              val ctx = LocalContext.current
+              var tick by remember { mutableIntStateOf(0) }
+              val files = remember(tick) { RecordService.dir(ctx).listFiles()?.sortedByDescending { it.lastModified() }.orEmpty() }
+              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                  Btn("Refresh list") { tick++ }
+                  Btn("Stop all recordings") { RecordService.cancel = true; tick++ }
+              }
+              Spacer(Modifier.height(10.dp))
+              if (files.isEmpty()) Text("No recordings yet. Pick a show in the guide and choose Record, or press Record while watching.")
+              LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                  items(files) { f ->
+                      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                          Cell(Modifier.weight(1f), onClick = { vm.playFile(f) }) { fo ->
+                              Text("${f.nameWithoutExtension}  ·  ${f.length() / 1048576} MB",
+                                  color = if (fo) Color.Black else Color.White, maxLines = 1)
+                          }
+                          Btn("Delete") { f.delete(); tick++ }
+                      }
+                  }
+              }
+          }
+
+          // ---------- settings ----------
+
+          @Composable
+          fun Settings(vm: Vm) {
+              val ctx = LocalContext.current
+              val p = remember { Repo.prefs(ctx) }
+              var pl by remember { mutableStateOf(p.getString("playlist", "").orEmpty()) }
+              var epg by remember { mutableStateOf(p.getString("epg", "").orEmpty()) }
+              var kw by remember { mutableStateOf(p.getString("ppvwords", "").orEmpty()) }
+              var host by remember { mutableStateOf("") }
+              var user by remember { mutableStateOf("") }
+              var pass by remember { mutableStateOf("") }
+
+              fun xtream(output: String) {
+                  val h = host.trim().trimEnd('/').let { if (it.startsWith("http")) it else "http://$it" }
+                  val u = Uri.encode(user.trim()); val pw = Uri.encode(pass.trim())
+                  pl = "$h/get.php?username=$u&password=$pw&type=m3u_plus&output=$output"
+                  epg = "$h/xmltv.php?username=$u&password=$pw"
+              }
+
+              Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                  Text("Playlist", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                  OutlinedTextField(pl, { pl = it }, label = { Text("M3U playlist URL") }, modifier = Modifier.fillMaxWidth())
+                  OutlinedTextField(epg, { epg = it }, label = { Text("XMLTV guide URL (optional)") }, modifier = Modifier.fillMaxWidth())
+                  OutlinedTextField(kw, { kw = it }, label = { Text("Extra PPV group keywords, comma separated (e.g. boxing, ufc)") },
+                      modifier = Modifier.fillMaxWidth())
+                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      Btn("Save and load") {
+                          p.edit().putString("playlist", pl.trim()).putString("epg", epg.trim()).putString("ppvwords", kw.trim()).apply()
+                          vm.reload(true); vm.tab = 0
+                      }
+                      Btn("Refresh now") { vm.reload(true) }
+                  }
+                  Text("Xtream Codes login", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 12.dp))
+                  OutlinedTextField(host, { host = it }, label = { Text("Server (host:port)") }, singleLine = true)
+                  OutlinedTextField(user, { user = it }, label = { Text("Username") }, singleLine = true)
+                  OutlinedTextField(pass, { pass = it }, label = { Text("Password") }, singleLine = true)
+                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      Btn("Fill in (HLS, best for rewind)") { xtream("m3u8") }
+                      Btn("Fill in (TS)") { xtream("ts") }
+                  }
+              }
+          }
+
+          // ---------- pay-per-view ----------
+
+          @Composable
+          fun Ppv(vm: Vm) {
+              val ctx = LocalContext.current
+              val chans = vm.ppv
+              var dlg by remember { mutableStateOf<Pair<Channel, Program?>?>(null) }
+              if (chans.isEmpty()) {
+                  Text("No pay-per-view channels found. If your provider groups them under another name, add keywords in Settings (for example: boxing, ufc).")
+                  return
+              }
+              val events = remember(vm.epg, chans) {
+                  val t = System.currentTimeMillis()
+                  chans.flatMap { c -> vm.programs(c).filter { it.end > t }.map { c to it } }
+                      .sortedBy { it.second.start }.take(40)
+              }
+              LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                  item { Text("Pay-per-view channels", fontSize = 20.sp, fontWeight = FontWeight.Bold) }
+                  items(chans) { c ->
+                      Cell(Modifier.fillMaxWidth(), onClick = { dlg = c to null }) { f ->
+                          Column {
+                              Text(c.name, fontWeight = FontWeight.Bold, color = if (f) Color.Black else Color.White)
+                              Text(vm.nowOn(c)?.let { "Now: ${it.title}" } ?: "Watch or record",
+                                  fontSize = 14.sp, color = if (f) Color.Black else Color(0xFF8D9BAD))
+                          }
+                      }
+                  }
+                  if (events.isNotEmpty()) {
+                      item { Text("Upcoming events", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 10.dp)) }
+                      items(events) { (c, p) ->
+                          Cell(Modifier.fillMaxWidth(), onClick = { dlg = c to p }) { f ->
+                              val day = android.text.format.DateFormat.format("EEE", Date(p.start)).toString()
+                              Text("$day ${hm(ctx, p.start)}   ${p.title}   ·   ${c.name}", maxLines = 1,
+                                  color = if (f) Color.Black else Color.White)
+                          }
+                      }
+                  }
+              }
+              dlg?.let { (c, p) -> ProgramDialog(vm, c, p) { dlg = null } }
+          }
+          EOF_SG
+          mkdir -p app/src/main/java/com/superiptv
+          cat > app/src/main/java/com/superiptv/PlayerScreen.kt <<'EOF_SG'
+          @file:OptIn(UnstableApi::class)
+
+          package com.superiptv
+
+          import android.content.Context
+          import android.widget.Toast
+          import androidx.activity.compose.BackHandler
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.material3.CircularProgressIndicator
+          import androidx.compose.material3.LinearProgressIndicator
+          import androidx.compose.material3.Text
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.focus.FocusRequester
+          import androidx.compose.ui.focus.focusRequester
+          import androidx.compose.ui.focus.focusable
+          import androidx.compose.ui.graphics.Brush
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.input.key.*
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.style.TextAlign
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import androidx.compose.ui.viewinterop.AndroidView
+          import androidx.media3.common.MediaItem
+          import androidx.media3.common.PlaybackException
+          import androidx.media3.common.Player
+          import androidx.media3.common.util.UnstableApi
+          import androidx.media3.datasource.DefaultHttpDataSource
+          import androidx.media3.exoplayer.DefaultLoadControl
+          import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+          import androidx.media3.extractor.DefaultExtractorsFactory
+          import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
+          import androidx.media3.ui.AspectRatioFrameLayout
+          import androidx.media3.ui.PlayerView
+          import kotlinx.coroutines.delay
+
+          fun buildPlayer(c: Context): ExoPlayer {
+              val http = DefaultHttpDataSource.Factory()
+                  .setUserAgent(Repo.UA).setAllowCrossProtocolRedirects(true)
+                  .setConnectTimeoutMs(15_000).setReadTimeoutMs(30_000)
+              val extractors = DefaultExtractorsFactory()
+                  .setTsExtractorFlags(
+                      DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                          DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+                  )
+                  .setConstantBitrateSeekingEnabled(true)
+              val load = DefaultLoadControl.Builder()
+                  .setBufferDurationsMs(30_000, 120_000, 2_500, 5_000)
+                  .setBackBuffer(60_000, true)
+                  .build()
+              return ExoPlayer.Builder(c)
+                  .setMediaSourceFactory(DefaultMediaSourceFactory(http, extractors))
+                  .setLoadControl(load)
+                  .setHandleAudioBecomingNoisy(true)
+                  .build()
+          }
+
+          fun fmt(ms: Long): String {
+              val s = (ms / 1000).coerceAtLeast(0)
+              return "%d:%02d:%02d".format(s / 3600, s % 3600 / 60, s % 60)
+          }
+
+          @Composable
+          fun PlayerScreen(vm: Vm, item: PlayItem) {
+              val ctx = LocalContext.current
+              val player = remember { buildPlayer(ctx) }
+              var show by remember { mutableStateOf(true) }
+              var poked by remember { mutableLongStateOf(0L) }
+              var pos by remember { mutableLongStateOf(0L) }
+              var dur by remember { mutableLongStateOf(0L) }
+              var isPlaying by remember { mutableStateOf(true) }
+              var buffering by remember { mutableStateOf(true) }
+              var live by remember { mutableStateOf(false) }
+              var err by remember { mutableStateOf<String?>(null) }
+              var retries by remember { mutableIntStateOf(0) }
+              val root = remember { FocusRequester() }
+
+              fun poke() { show = true; poked = System.nanoTime() }
+              fun toast(t: String) = Toast.makeText(ctx, t, Toast.LENGTH_SHORT).show()
+
+              fun toggle() {
+                  if (err != null) { err = null; player.prepare(); player.play() }
+                  else if (player.isPlaying) player.pause() else player.play()
+              }
+              fun seek(d: Long) {
+                  if (!player.isCurrentMediaItemSeekable) { toast("This stream can't be rewound. Use Record instead."); return }
+                  val max = if (player.duration > 0) player.duration else Long.MAX_VALUE
+                  val t = player.currentPosition + d
+                  if (player.isCurrentMediaItemLive && t >= max - 1500) player.seekToDefaultPosition()
+                  else player.seekTo(t.coerceIn(0L, max))
+              }
+              fun goLive() { if (player.isCurrentMediaItemLive) player.seekToDefaultPosition() }
+              fun zap(d: Int) {
+                  val cur = item.ch ?: return
+                  val l = vm.channels.filter { it.kind == cur.kind }
+                  if (l.size < 2) return
+                  val i = l.indexOfFirst { it.url == cur.url }
+                  vm.play(l[(i + d + l.size) % l.size])
+              }
+              fun record() { item.ch?.let { vm.record(it, vm.nowOn(it)) } }
+
+              DisposableEffect(Unit) { onDispose { player.release() } }
+              DisposableEffect(player) {
+                  val l = object : Player.Listener {
+                      override fun onPlayerError(e: PlaybackException) { err = "Can't play this stream (${e.errorCodeName})." }
+                      override fun onIsPlayingChanged(b: Boolean) { isPlaying = b }
+                      override fun onPlaybackStateChanged(s: Int) { buffering = s == Player.STATE_BUFFERING }
+                  }
+                  player.addListener(l)
+                  onDispose { player.removeListener(l) }
+              }
+              LaunchedEffect(item.url) {
+                  err = null; retries = 0
+                  player.setMediaItem(MediaItem.fromUri(item.url))
+                  player.prepare(); player.playWhenReady = true
+                  poke()
+              }
+              LaunchedEffect(err) { // auto-reconnect live streams a few times
+                  if (err != null && (item.ch?.kind == Kind.LIVE || item.ch?.kind == Kind.PPV) && retries < 5) {
+                      delay(4000); retries++; err = null; player.prepare()
+                  }
+              }
+              LaunchedEffect(Unit) {
+                  while (true) {
+                      pos = player.currentPosition
+                      dur = player.duration.coerceAtLeast(0L)
+                      live = player.isCurrentMediaItemLive
+                      delay(500)
+                  }
+              }
+              LaunchedEffect(poked) { delay(5000); if (isPlaying) show = false }
+              LaunchedEffect(show) { try { root.requestFocus() } catch (e: Exception) {} }
+              BackHandler { vm.playing = null }
+
+              val ch = item.ch
+              val now = ch?.let { vm.nowOn(it) }
+
+              Box(
+                  Modifier.fillMaxSize().background(Color.Black)
+                      .focusRequester(root).focusable()
+                      .onPreviewKeyEvent { e ->
+                          if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                          poke()
+                          val step = if (e.nativeKeyEvent.repeatCount > 3) 60_000L else 10_000L
+                          when (e.key) {
+                              Key.DirectionCenter, Key.Enter, Key.NumPadEnter, Key.MediaPlayPause, Key.Spacebar -> { toggle(); true }
+                              Key.DirectionLeft, Key.MediaRewind -> { seek(-step); true }
+                              Key.DirectionRight, Key.MediaFastForward -> { seek(step); true }
+                              Key.DirectionUp, Key.ChannelUp -> { zap(-1); true }
+                              Key.DirectionDown, Key.ChannelDown -> { zap(1); true }
+                              Key.MediaRecord, Key.ProgramRed, Key.R -> { record(); true }
+                              Key.MediaNext, Key.ProgramGreen, Key.G -> { goLive(); true }
+                              else -> false
+                          }
+                      }
+              ) {
+                  AndroidView(
+                      factory = {
+                          PlayerView(it).apply {
+                              useController = false
+                              this.player = player
+                              resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                              keepScreenOn = true
+                              isFocusable = false
+                          }
+                      },
+                      modifier = Modifier.fillMaxSize()
+                  )
+                  if (buffering && err == null) CircularProgressIndicator(Modifier.align(Alignment.Center), color = ACC)
+                  err?.let {
+                      Text("$it\nPress OK to retry.", Modifier.align(Alignment.Center), color = Color.White,
+                          textAlign = TextAlign.Center, fontSize = 20.sp)
+                  }
+                  if (show) {
+                      Column(
+                          Modifier.align(Alignment.TopStart).fillMaxWidth()
+                              .background(Brush.verticalGradient(listOf(Color(0xCC000000), Color.Transparent)))
+                              .padding(24.dp)
+                      ) {
+                          Text(item.title, fontSize = 26.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                          now?.let { Text("Now: ${it.title}  (until ${hm(ctx, it.end)})", color = Color(0xFFCBD5E1)) }
+                      }
+                      Column(
+                          Modifier.align(Alignment.BottomStart).fillMaxWidth()
+                              .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC000000))))
+                              .padding(24.dp)
+                      ) {
+                          LinearProgressIndicator(
+                              progress = { if (dur > 0) (pos.toFloat() / dur).coerceIn(0f, 1f) else 0f },
+                              modifier = Modifier.fillMaxWidth().height(6.dp), color = ACC, trackColor = Color(0x55FFFFFF)
+                          )
+                          Spacer(Modifier.height(6.dp))
+                          val behind = dur - pos
+                          Text(
+                              when {
+                                  live && behind < 8000 -> "● LIVE"
+                                  live -> "−${fmt(behind)} behind live"
+                                  else -> "${fmt(pos)} / ${fmt(dur)}"
+                              },
+                              color = if (live && behind < 8000) Color(0xFFFF5252) else Color.White,
+                              fontWeight = FontWeight.Bold
+                          )
+                          Spacer(Modifier.height(8.dp))
+                          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                              Btn("−10s") { seek(-10_000) }
+                              Btn(if (isPlaying) "Pause" else "Play") { toggle() }
+                              Btn("+10s") { seek(10_000) }
+                              if (live) Btn("Go live") { goLive() }
+                              if (ch != null) Btn("Record") { record() }
+                              Btn("Back") { vm.playing = null }
+                          }
+                          Text(
+                              "◀ ▶ seek 10s (hold = 60s)   OK pause/play   ▲ ▼ change channel   Red = record   Green = live",
+                              color = Color(0xFF8D9BAD), fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp)
+                          )
+                      }
+                  }
+              }
+          }
+          EOF_SG
+          mkdir -p app/src/main/java/com/superiptv
+          cat > app/src/main/java/com/superiptv/RecordService.kt <<'EOF_SG'
+          package com.superiptv
+
+          import android.app.AlarmManager
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.Environment
+          import androidx.core.app.NotificationCompat
+          import androidx.core.app.ServiceCompat
+          import androidx.core.content.ContextCompat
+          import java.io.File
+          import java.io.OutputStream
+          import java.net.URL
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import java.util.concurrent.atomic.AtomicInteger
+          import kotlin.concurrent.thread
+
+          /** DVR: saves a live stream (raw TS or HLS) to disk until [end], now or at a scheduled start. */
+          class RecordService : Service() {
+              companion object {
+                  @Volatile var cancel = false
+
+                  fun dir(c: Context): File =
+                      File(c.getExternalFilesDir(Environment.DIRECTORY_MOVIES), "Recordings").apply { mkdirs() }
+
+                  private fun intent(c: Context, url: String, name: String, end: Long) =
+                      Intent(c, RecordService::class.java).putExtra("url", url).putExtra("name", name).putExtra("end", end)
+
+                  fun start(c: Context, url: String, name: String, end: Long) =
+                      ContextCompat.startForegroundService(c, intent(c, url, name, end))
+
+                  fun schedule(c: Context, url: String, name: String, startMs: Long, end: Long) {
+                      val i = intent(c, url, name, end)
+                      val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                      val id = (startMs / 1000).toInt()
+                      val pi = if (Build.VERSION.SDK_INT >= 26) PendingIntent.getForegroundService(c, id, i, flags)
+                               else PendingIntent.getService(c, id, i, flags)
+                      (c.getSystemService(Context.ALARM_SERVICE) as AlarmManager)
+                          .setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, startMs, pi)
+                  }
+              }
+
+              private val active = AtomicInteger(0)
+              override fun onBind(i: Intent?) = null
+
+              override fun onStartCommand(i: Intent?, flags: Int, startId: Int): Int {
+                  if (i == null) return START_NOT_STICKY
+                  val url = i.getStringExtra("url") ?: return START_NOT_STICKY
+                  val name = i.getStringExtra("name") ?: "Recording"
+                  val end = i.getLongExtra("end", 0L)
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      getSystemService(NotificationManager::class.java)
+                          .createNotificationChannel(NotificationChannel("rec", "Recordings", NotificationManager.IMPORTANCE_LOW))
+                  }
+                  val n = NotificationCompat.Builder(this, "rec")
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .setContentTitle("Recording").setContentText(name).build()
+                  ServiceCompat.startForeground(
+                      this, 1, n,
+                      if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
+                  )
+                  cancel = false
+                  active.incrementAndGet()
+                  thread {
+                      try { record(url, name, end) } finally { if (active.decrementAndGet() == 0) stopSelf() }
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private fun live(end: Long) = System.currentTimeMillis() < end && !cancel
+
+              private fun record(url: String, name: String, end: Long) {
+                  val safe = name.replace(Regex("[^A-Za-z0-9 _-]"), "_").trim().take(60)
+                  val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                  val f = File(dir(this), "${safe}_$stamp.ts")
+                  try {
+                      f.outputStream().buffered().use { out ->
+                          if (url.substringBefore('?').endsWith(".m3u8")) hls(url, end, out) else raw(url, end, out)
+                      }
+                  } catch (e: Exception) { /* keep whatever was saved */ }
+                  if (f.length() == 0L) f.delete()
+              }
+
+              private fun raw(url: String, end: Long, out: OutputStream) {
+                  Repo.get(url).use { r ->
+                      val ins = r.body!!.byteStream()
+                      val buf = ByteArray(64 * 1024)
+                      while (live(end)) {
+                          val n = ins.read(buf)
+                          if (n < 0) break
+                          out.write(buf, 0, n)
+                      }
+                  }
+              }
+
+              private fun hls(first: String, end: Long, out: OutputStream) {
+                  var url = first
+                  val seen = HashSet<String>()
+                  while (live(end)) {
+                      val lines = Repo.get(url).use { it.body!!.string() }.lines().map { it.trim() }
+                      val v = lines.indexOfFirst { it.startsWith("#EXT-X-STREAM-INF") }
+                      if (v >= 0) { // master playlist: follow the first variant
+                          url = URL(URL(url), lines.drop(v + 1).first { it.isNotEmpty() && !it.startsWith("#") }).toString()
+                          continue
+                      }
+                      for (l in lines) {
+                          if (l.isEmpty() || l.startsWith("#")) continue
+                          val seg = URL(URL(url), l).toString()
+                          if (seen.add(seg)) Repo.get(seg).use { it.body!!.byteStream().copyTo(out) }
+                          if (!live(end)) return
+                      }
+                      if (lines.any { it.startsWith("#EXT-X-ENDLIST") }) return
+                      Thread.sleep(3000)
+                  }
+              }
+          }
+          EOF_SG
+          mkdir -p app/src/main/java/com/superiptv
+          cat > app/src/main/java/com/superiptv/Repo.kt <<'EOF_SG'
+          package com.superiptv
+
+          import android.content.Context
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import okhttp3.Response
+          import java.io.File
+          import java.util.concurrent.TimeUnit
+          import java.util.zip.GZIPInputStream
+
+          object Repo {
+              const val UA = "VLC/3.0.18 LibVLC/3.0.18"
+              val client: OkHttpClient = OkHttpClient.Builder()
+                  .connectTimeout(15, TimeUnit.SECONDS)
+                  .readTimeout(60, TimeUnit.SECONDS)
+                  .build()
+
+              fun get(url: String): Response =
+                  client.newCall(Request.Builder().url(url).header("User-Agent", UA).build()).execute()
+
+              fun prefs(c: Context) = c.getSharedPreferences("iptv", Context.MODE_PRIVATE)
+
+              private fun fresh(f: File) = f.exists() && System.currentTimeMillis() - f.lastModified() < 6 * 3600_000L
+
+              private fun download(url: String, dest: File) {
+                  val tmp = File(dest.path + ".tmp")
+                  get(url).use { r ->
+                      if (!r.isSuccessful) error("Server answered HTTP ${r.code}")
+                      var s = r.body!!.byteStream()
+                      if (url.substringBefore('?').endsWith(".gz")) s = GZIPInputStream(s)
+                      s.use { i -> tmp.outputStream().use { o -> i.copyTo(o) } }
+                  }
+                  dest.delete(); tmp.renameTo(dest)
+              }
+
+              suspend fun load(c: Context, refresh: Boolean): Pair<List<Channel>, Map<String, List<Program>>> =
+                  withContext(Dispatchers.IO) {
+                      val p = prefs(c)
+                      val pl = p.getString("playlist", "").orEmpty()
+                      if (pl.isBlank()) return@withContext emptyList<Channel>() to emptyMap<String, List<Program>>()
+                      val plf = File(c.cacheDir, "playlist.m3u")
+                      if (refresh || !fresh(plf)) {
+                          try { download(pl, plf) } catch (e: Exception) { if (!plf.exists()) throw e }
+                      }
+                      val extra = p.getString("ppvwords", "").orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                      val (channels, tvg) = plf.useLines { M3u.parse(it, extra) }
+                      val epgUrl = p.getString("epg", "").orEmpty().ifBlank { tvg.orEmpty() }
+                      val keep = channels.flatMap { listOf(it.epgId, it.name) }.filter { it.isNotBlank() }.toHashSet()
+                      var epg = emptyMap<String, List<Program>>()
+                      if (epgUrl.isNotBlank()) {
+                          try {
+                              val ef = File(c.cacheDir, "epg.xml")
+                              if (refresh || !fresh(ef)) download(epgUrl, ef)
+                              val now = System.currentTimeMillis()
+                              epg = ef.inputStream().buffered().use { Xmltv.parse(it, now - 3600_000L, now + 72 * 3600_000L, keep) }
+                          } catch (e: Exception) { /* guide is optional */ }
+                      }
+                      channels to epg
+                  }
+          }
+          EOF_SG
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/logo.xml <<'EOF_SG'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#3FB6A8" />
+              <corners android:radius="24dp" />
+          </shape>
+          EOF_SG
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF_SG'
+          <resources><string name="app_name">MackVision</string></resources>
+          EOF_SG
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/themes.xml <<'EOF_SG'
+          <resources>
+              <style name="Theme.App" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">@android:color/black</item>
+              </style>
+          </resources>
+          EOF_SG
+          mkdir -p .
+          cat > build.gradle.kts <<'EOF_SG'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_SG
+          mkdir -p .
+          cat > gradle.properties <<'EOF_SG'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF_SG
+          mkdir -p gradle/wrapper
+          cat > gradle/wrapper/gradle-wrapper.properties <<'EOF_SG'
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.7-bin.zip
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          EOF_SG
+          mkdir -p .
+          cat > settings.gradle.kts <<'EOF_SG'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "MackVision"
+          include(":app")
+          EOF_SG
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+      - name: Publish APK as a release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: MackVision v${{ github.run_number }}
+          make_latest: true
+          files: app/build/outputs/apk/debug/app-debug.apk
